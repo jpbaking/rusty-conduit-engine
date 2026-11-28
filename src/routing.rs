@@ -512,15 +512,20 @@ impl RoutingInput {
         all
     }
 
+    /// Validate exactly like [`Self::validate`] and return the compiled [`Router`], so a caller
+    /// that validates and then routes compiles the rules once instead of twice.
+    pub fn compile(&self) -> Result<Router, RoutingError> {
+        self.validate_profiles()?;
+        self.validate_targets()?;
+        self.validate_no_self_loop()?;
+        Ok(Router::from_input(self)?)
+    }
+
     /// Fully validate the routing model: profile shapes, password sources, profile
     /// references, self-loops against [`Self::listeners`], and every rule, bypass list, and
     /// composite profile exactly as the router will compile them.
     pub fn validate(&self) -> Result<(), RoutingError> {
-        self.validate_profiles()?;
-        self.validate_targets()?;
-        self.validate_no_self_loop()?;
-        crate::router::validate::validate_config(self)?;
-        Ok(())
+        self.compile().map(|_| ())
     }
 
     /// Per-profile checks (names, built-in types, password sources, required fields).
@@ -1112,6 +1117,17 @@ impl RoutingState {
         opts: DialerOptions,
     ) -> Result<Self, RoutingSetupError> {
         let router = Router::from_input(input)?;
+        Self::from_router(router, input, opts)
+    }
+
+    /// Build the state around an already compiled `router` (for example from
+    /// [`RoutingInput::compile`]): the same registry, forward proxies, timeout, keepalive,
+    /// and filter as [`Self::from_input`], without compiling the rules again.
+    pub fn from_router(
+        router: Router,
+        input: &RoutingInput,
+        opts: DialerOptions,
+    ) -> Result<Self, RoutingSetupError> {
         let opts = DialerOptions {
             keepalive: input.keepalive,
             filter: opts.filter.or_else(|| input.filter.clone().map(Arc::new)),
@@ -1730,5 +1746,42 @@ inherit = true
                 "unexpected `{forbidden}` in:\n{encoded}"
             );
         }
+    }
+
+    #[test]
+    fn compile_matches_validate() {
+        for text in [
+            "[profiles.p]\ntype = \"http\"\nhost = \"10.0.0.1\"\nport = 3128\n[routing]\ndefault = \"p\"\n",
+            "[routing]\ndefault = \"ghost\"\n",
+            "[profiles.p]\ntype = \"http\"\nport = 1\n",
+            "[[routing.http.rules]]\nhost_regex = \"(\"\ntarget = \"direct\"\n",
+        ] {
+            let input = test_support::input(text);
+            assert_eq!(
+                input.validate().map_err(|e| e.to_string()),
+                input.compile().map(|_| ()).map_err(|e| e.to_string()),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn from_router_matches_from_input() {
+        let input = test_support::input(
+            "[profiles.p]\ntype = \"http\"\nhost = \"10.0.0.1\"\nport = 3128\n\
+                 [profiles.s]\ntype = \"https\"\nhost = \"proxy.example\"\nport = 443\n\
+                 [routing]\ndefault = \"p\"\n",
+        );
+        let a = RoutingState::from_input(&input, DialerOptions::default()).unwrap();
+        let b =
+            RoutingState::from_router(input.compile().unwrap(), &input, DialerOptions::default())
+                .unwrap();
+        let keys = |s: &RoutingState| s.forward_proxies.keys().cloned().collect::<Vec<_>>();
+        assert_eq!(keys(&a), vec!["p".to_string(), "s".to_string()]);
+        assert_eq!(keys(&a), keys(&b));
+        assert_eq!(a.connect_timeout, b.connect_timeout);
+        assert_eq!(a.keepalive, b.keepalive);
+        assert_eq!(a.filter.is_some(), b.filter.is_some());
+        assert_eq!(a.router.profile_count(), b.router.profile_count());
     }
 }

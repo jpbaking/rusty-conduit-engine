@@ -1,61 +1,55 @@
-# GOAL — Engine P-09: indexed routing and filter matching, lighter hot path, reload-safe counters
+# GOAL — Engine: compile routing once (RoutingInput::compile, RoutingState::from_router)
 
 ## Goal
-- Goal ID: 20261128-engine-p09-router-index
-- Outcome: `Router` and `HostFilter` match hosts through hash sets, suffix sets, and regex sets instead of one regex per rule, runs of host-only rules are looked up through an index that keeps first-match order, the per-request path stops re-normalizing hosts, cloning targets, querying the local clock, and looking counters up in maps, and a reload keeps counters only for profiles and rules that still exist (B-07 engine support) — with routing decisions unchanged.
-- Done when: the Full verification command exits 0; the equivalence tests (indexed result == linear-scan result over generated corpora) pass; `cargo run --release --example route_bench` shows the 5000-rule host-only case at least 10× faster than the baseline recorded in phase-0001; every behavior difference has a `docs/DIVERGENCE-LEDGER.md` entry; and `git diff <baseline>..HEAD` touches only paths under some phase's `Scope: In`.
+- Goal ID: 20261129-engine-compile-once
+- Outcome: consumers can validate and compile a routing configuration in one step (`RoutingInput::compile` returns the `Router` that `validate` already builds and discards) and build a full `RoutingState` from that router (`RoutingState::from_router`, with the forward proxies, timeout, keepalive, and filter that `from_input` sets), so rusty-conduit-switch can compile its router once per startup and per reload (P-11, Phase 3b).
+- Done when: the Full verification command exits 0; `validate()` and `compile()` give identical results on every existing validation test; `from_input` is implemented through `from_router`; a divergence-ledger entry records the new API; every phase `## Verify` passes.
 - Goal status: completed
 - Goal status meaning: drafting | approved | executing | blocked-on-human | in-review | awaiting-acceptance | completed | abandoned
-- Last completed phase: phase-0005
+- Last completed phase: phase-0002
 
 ## Execution
 - Execution mode: delegated
-- Planner tier: Claude Code (claude-opus-5-5)
-- Executor tier: agy --model gemini-4-neon-medium via the herdr-subagent skill (fallback: claude --model opus --effort medium via herdr-subagent while agy is rate-limited)
+- Planner tier: Claude Code (Fable 5)
+- Executor tier: opencode with remote-lm/ornith-1.5-35b-a3b-apex-mtp via the herdr-subagent skill (user choice 2026-11-29; agy quota exhausted)
 - Full verification: cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo clippy --all-targets --no-default-features --locked -- -D warnings && cargo clippy --all-targets --all-features --locked -- -D warnings && cargo test --locked && cargo test --no-default-features --locked && cargo test --all-features --locked && python3 scripts/check-pure-rust-crypto.py
 
 ## Git
 - Repository: yes
 - Strategy: isolated-branch
 - Starting branch: main
-- Work branch: goal/20261128-engine-p09-router-index
-- Baseline commit: 55330cd6dbf4d2a9f0fbae0da713ae5b8d7700b3
-- Starting upstream at start: origin/main@55330cd6dbf4d2a9f0fbae0da713ae5b8d7700b3
+- Work branch: goal/20261129-engine-compile-once
+- Baseline commit: 05485a4c0fdd5315e4e6954a199a55d34cd17bc1
+- Starting upstream at start: origin/main@05485a4c0fdd5315e4e6954a199a55d34cd17bc1
 - Work upstream at start: none
 
 ## Phases
-- [done] phase-0001 — Routing benchmark example and baseline
-- [done] phase-0002 — Indexed conditions and destination filter
-- [done] phase-0003 — First-match index across host-only rule runs
-- [done] phase-0004 — Hot-path allocation, clock, and counter lookups
-- [done] phase-0005 — Reload-safe counters, divergence entries, docs, and after-numbers
+- [done] phase-0001 — RoutingInput::compile and RoutingState::from_router
+- [done] phase-0002 — Divergence entry and docs
 
 ## Handoff
-- Current position: completed; accepted by the user 2026-11-28; squashed into one commit and merged to main
+- Current position: completed
 - Next role: planner
-- Next action: none (no tag until every optimization is done; next: roadmap Phase 3b with consumers pinned by rev)
-- Last verified evidence: Gate D → Full verification exit 0 (721 tests, PURE_RUST_CRYPTO_OK); 5000-rule host ≈100×, wildcard ≈3900× faster
+- Next action: none
+- Last verified evidence: Gate D Full verification exit 0
 - Blockers: none
 
 ## Review
-- Reviewed by: planner, Claude Code (claude-opus-5-5)
-- Verification result: pass — Full verification exit 0 on all three feature sets; equivalence tests (wildcard fast paths vs full regex, combined vs separate regexes, compiled vs plain filter, indexed vs linear first match over 3 seeds) pass; benchmark meets the ≥10× done-when (5000 host ≈100×, wildcard ≈3900×; mixed and url not slower than baseline)
-- Diff reviewed: 55330cd..e028b32, read in full (all code written by the planner except examples/route_bench.rs, reviewed at phase-0001 acceptance); 9 non-ledger paths, all within phase Scope: In (phase-0002 scope amended for the router's filter field); 11 Goal-ID commits, no merges; no non-test unwraps or debug output; no dependency or Cargo.lock change; no declared MSRV (CI uses stable), so `Option::is_none_or` is fine
-- Findings: none open. Fixed during execution: the per-rule hash-set regression (NameSet small/large), the one-segment-per-rule overhead (linear ranges). Skipped with reason: pre-resolved counters (phase-0004). Deferred and recorded in docs/TODO.md: direct-dial filter scan in net.rs, PinnedRouting by value, URL / mixed rules still linear
+- Reviewed by: Claude Code (Fable 5), planner, 2026-11-29
+- Verification result: Full verification exit 0 (fmt; clippy default / no-default / all-features; tests lib 216 / 202 / 256; PURE_RUST_CRYPTO_OK)
+- Diff reviewed: 05485a4..HEAD read in full (src/routing.rs, DOX.md, docs/DIVERGENCE-LEDGER.md, ledger); all paths within phase scopes
+- Findings: phase-0001 test indentation misaligned (rustfmt skips long string) — fixed in phase-0002 sub-task 3; no other findings
 
 ## Log
-- created ledger with 5 phases; replaces the completed ledger 20261128-engine-v070-api (kept in Git history)
-- source plan: rusty-conduit-series/docs/OPTIMIZATION.md P-09, plus the engine half of B-07 (switch counter pruning / unnamed-rule keys)
-- user decisions (2026-11-28): no engine tag until every optimization is done, so P-09 lands on the same untagged `main` as v0.7.0 (no separate v0.7.1); Phase 3b follows with consumers pinned by `rev`
-- planner decisions: no new dependencies (no `aho-corasick`: `Keyword` keeps its substring scan; `regex::RegexSet` is already in `regex`); `PinnedRouting` by value is deferred — it changes the public `RouteResolver::pin` signature, which every embedder implements, for one allocation per request; P-11 needs no engine change (`RoutingState::new(router, registry)` already takes a precompiled `Router`) and is Phase 3b consumer work
-- planner decisions: equivalence over raw speed — every index keeps a linear-scan reference path in tests, and any pattern the index cannot classify falls back to the existing regex
-- user approved the goal (Gate A) on 2026-11-28; Gate B: branch goal/20261128-engine-p09-router-index created from main at baseline 55330cd6dbf4d2a9f0fbae0da713ae5b8d7700b3; Gate C: execution started (approval covered branch + start, as in the previous goal)
-- delegated phase-0001 to agy (herdr-subagent)
-- phase-0001 done: added `examples/route_bench.rs` and recorded two baseline runs in `.goal-ledger/phase-0001.md`
-- planner accepted phase-0001 (baseline recorded); began phase-0002
-- phase-0002 done (planner): indexed conditions and filter; scope amended for the router's filter field
-- phase-0003 done (planner): first-match index for host-only runs; ≥10× target met
-- phase-0004 done (planner): Cow host, borrowed defaults, per-minute clock memo; pre-resolved counters skipped with reason
-- phase-0005 done (planner): with_counters_from, M-19/M-20, docs, final numbers; status in-review
-- Gate D passed; status awaiting-acceptance
-- user accepted 2026-11-28 and chose squash; all squash checks passed (clean tree, on the work branch, 12 Goal-ID commits, no merges, nothing on origin, origin/main at the baseline); squashed, merged to main, pushed; no tag
+- created ledger with 2 phases; replaces the completed ledger 20261128-engine-p09-router-index (kept in Git history)
+- source: found while drafting rusty-conduit-switch Phase 3b (2026-11-29): `RoutingState::new(router, registry)` leaves `forward_proxies` empty and uses default timeout / keepalive / filter, so it cannot replace `from_input`; and `RoutingInput::validate` compiles a `Router` (via `validate_config` → `Router::from_input_with_listeners`) and throws it away
+- user decisions (2026-11-29): no engine tag until every optimization is done (consumers re-pin to the new engine commit); executor order agy neon medium → claude opus medium, trying agy first
+- planner decisions: additive API only (no behavior change): `compile()` runs exactly `validate()`'s steps and returns the router; `validate()` becomes `compile().map(|_| ())`; `from_input` becomes `Router::from_input` + `from_router`
+- Gate A approved by the user 2026-11-29; Gates B/C: goal branch from main 05485a4, execution started
+- planner rewrote phase-0001 sub-tasks with exact code blocks for a small executor model (no design change); removed the previous goal's phase-0003..0005 files
+- delegated phase-0001 to opencode (ornith-1.5-35b) via herdr-subagent
+- phase-0001 executed: added RoutingInput::compile (validate() = compile().map(|_| ())) and RoutingState::from_router (from_input() delegates to it); two new tests compile_matches_validate and from_router_matches_from_input; all Verify commands exit 0
+- planner accepted phase-0001 (diff matches Blocks 1-4 exactly; Full verification re-run, exit 0); closed the opencode session
+- phase-0002 done by planner (M-21, DOX line, test re-indent)
+- Gate D passed — awaiting acceptance
+- user accepted 2026-11-29; squash-merged into main (goal branch never pushed)
