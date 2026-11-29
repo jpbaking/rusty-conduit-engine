@@ -389,6 +389,7 @@ mod tests {
             profiles: vec![ImportedProfile {
                 key: "corp".into(),
                 comments: Vec::new(),
+                color: None,
                 config: config.clone(),
             }],
             rules: vec![ImportedRule {

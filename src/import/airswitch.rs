@@ -94,6 +94,9 @@ pub struct ImportedProfile {
     pub key: String,
     /// Comment lines written above the table.
     pub comments: Vec<String>,
+    /// The AirSwitch FixedProfile's `color` (for example `#99ccee`), if set. Not written to
+    /// TOML; kept for embedders that show it.
+    pub color: Option<String>,
     pub config: ProfileConfig,
 }
 
@@ -644,6 +647,9 @@ impl<'a> Converter<'a> {
 
     fn convert_fixed(&mut self, name: &str, v: &Value, slug: &str) -> Leaf {
         let header = format!("Imported from AirSwitch profile {name:?}");
+        let color = str_field(v, "color")
+            .filter(|c| !c.is_empty())
+            .map(str::to_string);
         let fallback = self.proxy_of(name, v, "fallbackProxy");
         let http = self.proxy_of(name, v, "proxyForHttp");
         let https = self.proxy_of(name, v, "proxyForHttps");
@@ -704,6 +710,7 @@ impl<'a> Converter<'a> {
                     self.out_profiles.push(ImportedProfile {
                         key: slug.to_string(),
                         comments,
+                        color: color.clone(),
                         config: cfg,
                     });
                     Leaf::Target(slug.to_string())
@@ -744,6 +751,7 @@ impl<'a> Converter<'a> {
                     subs.push(ImportedProfile {
                         key,
                         comments,
+                        color: color.clone(),
                         config: cfg,
                     });
                 }
@@ -770,6 +778,7 @@ impl<'a> Converter<'a> {
         self.out_profiles.push(ImportedProfile {
             key: slug.to_string(),
             comments,
+            color: color.clone(),
             config: composite,
         });
         self.out_profiles.extend(subs);
@@ -1741,6 +1750,32 @@ mod tests {
         assert_eq!(c.fallback_proxy.as_deref(), Some("split_fallback"));
         assert_eq!(imp.profiles[2].config.kind, ProfileType::Https);
         assert_eq!(imp.profiles[3].config.username.as_deref(), Some("u"));
+    }
+
+    #[test]
+    fn fixed_profile_color_is_kept() {
+        let imp = conv(
+            r##"{"+Corp":{"name":"Corp","profileType":"FixedProfile","color":"#99ccee",
+                "fallbackProxy":{"scheme":"http","host":"10.0.0.2","port":3128}},
+                "+Split":{"name":"Split","profileType":"FixedProfile","color":"#ffcc00",
+                "proxyForHttp":{"scheme":"http","host":"h","port":8080},
+                "fallbackProxy":{"scheme":"socks5","host":"f","port":1080}},
+                "+Plain":{"name":"Plain","profileType":"FixedProfile","color":"",
+                "fallbackProxy":{"scheme":"http","host":"10.0.0.3","port":3128}}}"##,
+        );
+        let color = |key: &str| {
+            imp.profiles
+                .iter()
+                .find(|p| p.key == key)
+                .unwrap_or_else(|| panic!("no profile {key}"))
+                .color
+                .clone()
+        };
+        assert_eq!(color("corp").as_deref(), Some("#99ccee"));
+        assert_eq!(color("split").as_deref(), Some("#ffcc00"));
+        assert_eq!(color("split_http").as_deref(), Some("#ffcc00"));
+        assert_eq!(color("split_fallback").as_deref(), Some("#ffcc00"));
+        assert_eq!(color("plain"), None);
     }
 
     #[test]
