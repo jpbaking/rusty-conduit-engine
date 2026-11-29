@@ -58,6 +58,7 @@ pub enum UpstreamTlsVerification {
 
 /// MITM settings, independent of how a CLI loads its configuration.
 #[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct MitmOptions {
     /// The CA to sign leaf certificates with; `None` means MITM mode is OFF.
     pub ca: Option<CaSource>,

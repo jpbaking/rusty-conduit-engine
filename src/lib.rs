@@ -21,6 +21,7 @@ pub mod logging;
 pub mod mitm;
 pub mod mux;
 pub mod net;
+pub mod reverse;
 pub mod router;
 pub mod routing;
 pub mod server;

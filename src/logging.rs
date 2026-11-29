@@ -677,6 +677,7 @@ impl SocksLogRecord {
 
 /// Access-log sink configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct AccessLogConfig {
     pub format: LogFormat,
     pub http_access_log: Option<PathBuf>,

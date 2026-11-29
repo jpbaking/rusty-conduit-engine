@@ -19,7 +19,7 @@ Owns code under `src/upstream/`. Profile types and the `RoutingState` that build
 
 ## Feature Map
 - **Dialer trait, streams, errors, failover, registry** — `UpstreamDialer`, `UpstreamStream` (vectored writes), `DialError`, `dialer_for_profile`, `ProfileRegistry` (failover cooldown), `FailoverDialer`, external-dialer plumbing. Start: `mod.rs`.
-- **`direct` dialer** — OS-resolver connect (Happy Eyeballs across multiple addresses) with `TCP_NODELAY` and keepalive. Start: `direct.rs`. Files: `../net.rs`.
+- **`direct` dialer** — OS-resolver connect (Happy Eyeballs across multiple addresses) with `TCP_NODELAY`, keepalive, and the destination filter checked through `CompiledFilter`. Start: `direct.rs`. Files: `../net.rs`.
 - **`block` dialer** — refuses without touching DNS or the network. Start: `block.rs`.
 - **`http`/`https` `CONNECT` dialer** — `CONNECT` tunnel client with optional Basic auth and TLS to the proxy. Start: `http.rs`.
 - **`socks5` dialer** — RFC 1928 client with optional RFC 1929 auth and remote DNS. Start: `socks5.rs`.

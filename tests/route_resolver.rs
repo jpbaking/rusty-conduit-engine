@@ -8,7 +8,9 @@ use std::time::Duration;
 use rusty_conduit_engine::filter::AccessDenied;
 use rusty_conduit_engine::logging::{AccessLogConfig, AccessLogger, LogFormat, LogLevel, Logger};
 use rusty_conduit_engine::router::{RouteDecision, RouteRequest};
-use rusty_conduit_engine::routing::{ProfileType, RouteResolver, RoutingInput, RoutingState};
+use rusty_conduit_engine::routing::{
+    PinnedRouting, ProfileType, RouteResolver, RoutingInput, RoutingState,
+};
 use rusty_conduit_engine::server::{EngineHandlers, ListenPlan, Server};
 use rusty_conduit_engine::upstream::DialerOptions;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -44,8 +46,8 @@ impl RouteResolver for MockResolver {
         Arc::new(self.inner.clone())
     }
 
-    fn pin(&self) -> Arc<dyn RouteResolver> {
-        Arc::new(self.clone())
+    fn pin(&self) -> PinnedRouting {
+        PinnedRouting::Custom(Arc::new(self.clone()))
     }
 }
 

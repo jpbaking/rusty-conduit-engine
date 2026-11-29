@@ -84,7 +84,7 @@ use crate::mitm::UpstreamTlsVerification;
 use crate::net::relay_bidirectional;
 use crate::router::{RouteDecision, RouteRequest};
 use crate::routing::{resolve_route_async, Inbound};
-use crate::routing::{RouteResolver, RoutingCounters};
+use crate::routing::{PinnedRouting, RouteResolver, RoutingCounters};
 use crate::server::RoutingState;
 use crate::upstream::UpstreamStream;
 
@@ -318,7 +318,7 @@ pub(crate) struct MitmConnect {
     /// rules are configured.
     pub(crate) state: Arc<RoutingState>,
     /// Resolver pinned for the client connection (routes against [`Self::state`]).
-    pub(crate) route: Arc<dyn RouteResolver>,
+    pub(crate) route: PinnedRouting,
     /// The live resolver: with URL rules every decrypted request pins a fresh view of it
     /// (hot-reload).
     pub(crate) live: Arc<dyn RouteResolver>,
@@ -433,7 +433,7 @@ struct Dialer {
     target: ConnectTarget,
     server_name: ServerName<'static>,
     /// Pinned resolver deciding routes; [`Self::state`] is its dialing snapshot.
-    route: Arc<dyn RouteResolver>,
+    route: PinnedRouting,
     state: Arc<RoutingState>,
     logger: Logger,
 }
@@ -458,7 +458,7 @@ impl Dialer {
             scheme: Some("https"),
             url,
         };
-        resolve_route_async(self.route.as_ref(), &req, self.state.connect_timeout)
+        resolve_route_async(&self.route, &req, self.state.connect_timeout)
             .await
             .map_err(|denied| {
                 self.logger.info(format!(

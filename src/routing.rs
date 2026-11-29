@@ -463,6 +463,7 @@ impl ProfileConfig {
 /// Everything needed to validate and compile the routing model, independent of how a CLI
 /// loads its configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct RoutingInput {
     /// Declared upstream profiles (built-ins are added by [`Self::profiles_with_builtins`]).
     pub profiles: BTreeMap<String, ProfileConfig>,
@@ -943,8 +944,8 @@ pub trait RouteResolver: Send + Sync + fmt::Debug {
     fn state(&self) -> Arc<RoutingState>;
 
     /// A view whose [`Self::resolve`] and [`Self::state`] stay consistent with each other
-    /// and fixed from now on (for a hot-reloadable resolver: the current snapshot).
-    fn pin(&self) -> Arc<dyn RouteResolver>;
+    /// and fixed from now on (for a hot-reloadable resolver: the current snapshot, without allocating).
+    fn pin(&self) -> PinnedRouting;
 
     /// Route like [`Self::resolve`], answering `resolve_dns` lookups from `ips` (already
     /// resolved by the caller) instead of blocking DNS. `None` (the default) means the
@@ -1001,6 +1002,47 @@ fn is_ip_literal(host: &str) -> bool {
     host.parse::<IpAddr>().is_ok()
 }
 
+/// A routing view fixed when it was pinned ([`RouteResolver::pin`]): its `resolve` and
+/// `state` stay consistent with each other.
+#[derive(Clone, Debug)]
+pub enum PinnedRouting {
+    /// One snapshot of a built-in resolver; pinning only clones the `Arc`.
+    State(Arc<RoutingState>),
+    /// A custom resolver's own pinned view.
+    Custom(Arc<dyn RouteResolver>),
+}
+
+impl RouteResolver for PinnedRouting {
+    fn resolve(&self, req: &RouteRequest<'_>) -> Result<RouteDecision, AccessDenied> {
+        match self {
+            PinnedRouting::State(s) => s.router.route(req),
+            PinnedRouting::Custom(r) => r.resolve(req),
+        }
+    }
+
+    fn state(&self) -> Arc<RoutingState> {
+        match self {
+            PinnedRouting::State(s) => Arc::clone(s),
+            PinnedRouting::Custom(r) => r.state(),
+        }
+    }
+
+    fn pin(&self) -> PinnedRouting {
+        self.clone()
+    }
+
+    fn resolve_with_ips(
+        &self,
+        req: &RouteRequest<'_>,
+        ips: &[IpAddr],
+    ) -> Option<Result<RouteDecision, AccessDenied>> {
+        match self {
+            PinnedRouting::State(s) => Some(s.router.route_with_ips(req, ips)),
+            PinnedRouting::Custom(r) => r.resolve_with_ips(req, ips),
+        }
+    }
+}
+
 impl RouteResolver for RoutingState {
     fn resolve(&self, req: &RouteRequest<'_>) -> Result<RouteDecision, AccessDenied> {
         self.router.route(req)
@@ -1010,8 +1052,8 @@ impl RouteResolver for RoutingState {
         Arc::new(self.clone())
     }
 
-    fn pin(&self) -> Arc<dyn RouteResolver> {
-        Arc::new(self.clone())
+    fn pin(&self) -> PinnedRouting {
+        PinnedRouting::State(Arc::new(self.clone()))
     }
 
     fn resolve_with_ips(
@@ -1032,8 +1074,8 @@ impl RouteResolver for ArcSwap<RoutingState> {
         self.load_full()
     }
 
-    fn pin(&self) -> Arc<dyn RouteResolver> {
-        Arc::new(PinnedState(self.load_full()))
+    fn pin(&self) -> PinnedRouting {
+        PinnedRouting::State(self.load_full())
     }
 
     fn resolve_with_ips(
@@ -1054,7 +1096,7 @@ impl RouteResolver for SharedRouting {
         self.as_ref().state()
     }
 
-    fn pin(&self) -> Arc<dyn RouteResolver> {
+    fn pin(&self) -> PinnedRouting {
         self.as_ref().pin()
     }
 
@@ -1064,32 +1106,6 @@ impl RouteResolver for SharedRouting {
         ips: &[IpAddr],
     ) -> Option<Result<RouteDecision, AccessDenied>> {
         self.as_ref().resolve_with_ips(req, ips)
-    }
-}
-
-/// One loaded snapshot of a hot-reloadable resolver.
-#[derive(Debug)]
-struct PinnedState(Arc<RoutingState>);
-
-impl RouteResolver for PinnedState {
-    fn resolve(&self, req: &RouteRequest<'_>) -> Result<RouteDecision, AccessDenied> {
-        self.0.router.route(req)
-    }
-
-    fn state(&self) -> Arc<RoutingState> {
-        Arc::clone(&self.0)
-    }
-
-    fn pin(&self) -> Arc<dyn RouteResolver> {
-        Arc::new(PinnedState(Arc::clone(&self.0)))
-    }
-
-    fn resolve_with_ips(
-        &self,
-        req: &RouteRequest<'_>,
-        ips: &[IpAddr],
-    ) -> Option<Result<RouteDecision, AccessDenied>> {
-        Some(self.0.router.route_with_ips(req, ips))
     }
 }
 
@@ -1606,8 +1622,41 @@ mod tests {
         let d = resolve_route_async(&shared, &req, t).await.unwrap();
         assert_eq!(d.rule.as_deref(), Some("loop"));
         let pinned = shared.pin();
-        let d = resolve_route_async(pinned.as_ref(), &req, t).await.unwrap();
+        let d = resolve_route_async(&pinned, &req, t).await.unwrap();
         assert_eq!(d.rule.as_deref(), Some("loop"));
+    }
+
+    #[test]
+    fn hot_reloadable_pin_is_a_snapshot_without_allocation() {
+        let input = test_support::input(
+            "[profiles.p]\ntype = \"socks5\"\nhost = \"10.0.0.1\"\nport = 1080\n\
+             [[routing.rules]]\nname = \"loop\"\ncidr = [\"127.0.0.0/8\", \"::1/128\"]\n\
+             resolve_dns = true\ntarget = \"p\"\n",
+        );
+        let state = RoutingState::from_input(&input, DialerOptions::default())
+            .unwrap()
+            .with_generation(1);
+        let shared: SharedRouting = Arc::new(ArcSwap::from_pointee(state.clone()));
+
+        // Pinning a hot-reloadable resolver snapshots the current state without allocating a
+        // new Arc: the pinned snapshot is the one `load_full` currently returns.
+        assert!(matches!(
+            shared.pin(),
+            PinnedRouting::State(ref s) if Arc::ptr_eq(s, &shared.load_full())
+        ));
+
+        // A pin taken before a reload keeps the snapshot it was made from.
+        let before = shared.pin();
+        assert_eq!(before.state().config_generation, 1);
+
+        // The live handle follows the reload; a fresh pin sees the new generation.
+        shared.store(Arc::new(
+            RoutingState::from_input(&RoutingInput::default(), DialerOptions::default())
+                .unwrap()
+                .with_generation(2),
+        ));
+        assert_eq!(before.state().config_generation, 1);
+        assert_eq!(shared.pin().state().config_generation, 2);
     }
 
     #[tokio::test]
@@ -1626,8 +1675,8 @@ mod tests {
             fn state(&self) -> Arc<RoutingState> {
                 Arc::clone(&self.0)
             }
-            fn pin(&self) -> Arc<dyn RouteResolver> {
-                Arc::new(Custom(Arc::clone(&self.0)))
+            fn pin(&self) -> PinnedRouting {
+                PinnedRouting::Custom(Arc::new(Custom(Arc::clone(&self.0))))
             }
         }
         let input = test_support::input(

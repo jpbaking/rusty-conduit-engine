@@ -4,14 +4,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::{DialFuture, UpstreamDialer, UpstreamStream};
-use crate::filter::HostFilter;
-use crate::net::{connect_upstream_filtered, KeepaliveSettings};
+use crate::filter::{CompiledFilter, HostFilter};
+use crate::net::{connect_upstream_compiled, KeepaliveSettings};
 
 /// Dials targets directly: OS DNS on every dial, `TCP_NODELAY`, optional TCP keepalive and
 /// optional destination [`HostFilter`] (checked on the name and every resolved IP).
 #[derive(Debug, Clone, Default)]
 pub struct DirectDialer {
-    filter: Option<Arc<HostFilter>>,
+    filter: Option<Arc<CompiledFilter>>,
     keepalive: Option<KeepaliveSettings>,
 }
 
@@ -23,7 +23,7 @@ impl DirectDialer {
 
     /// Enforce `filter` on the destination before connecting.
     pub fn with_filter(mut self, filter: Arc<HostFilter>) -> Self {
-        self.filter = Some(filter);
+        self.filter = Some(Arc::new(CompiledFilter::new((*filter).clone())));
         self
     }
 
@@ -38,7 +38,7 @@ impl UpstreamDialer for DirectDialer {
     fn connect(&self, host: &str, port: u16, timeout: Duration) -> DialFuture<'_> {
         let host = host.to_string();
         Box::pin(async move {
-            let stream = connect_upstream_filtered(
+            let stream = connect_upstream_compiled(
                 &host,
                 port,
                 timeout,
@@ -87,5 +87,53 @@ mod tests {
         assert_eq!(&b, b"ping");
         server.await.unwrap();
         assert_eq!(d.redacted_upstream(), "direct");
+    }
+
+    #[tokio::test]
+    async fn compiled_filter_refuses_blocklisted_name_and_resolved_ip() {
+        use crate::filter::{is_access_denied, FilterRule};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // Keeps accepting so the listener stays open for the last dial.
+        let _accept = tokio::spawn(async move {
+            loop {
+                listener.accept().await.unwrap();
+            }
+        });
+
+        // Blocklisted by name: the compiled index rejects the domain before any dial.
+        let by_name =
+            DirectDialer::new().with_filter(Arc::new(HostFilter::Block(vec!["localhost"
+                .parse::<FilterRule>()
+                .unwrap()])));
+        let err = by_name
+            .connect("localhost", port, Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert!(is_access_denied(&err));
+
+        // Blocklisted by resolved IP: the name itself is fine, but 127.0.0.0/8 and ::1 are
+        // blocked, so the resolved address is rejected (DNS-to-loopback bypass).
+        let by_ip = DirectDialer::new().with_filter(Arc::new(HostFilter::Block(vec![
+            "127.0.0.0/8".parse::<FilterRule>().unwrap(),
+            "::1".parse::<FilterRule>().unwrap(),
+        ])));
+        let err = by_ip
+            .connect("localhost", port, Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert!(is_access_denied(&err));
+
+        // A domain blocklist that does not match leaves the IP path untouched: connecting to
+        // an IP literal still succeeds.
+        let unrelated =
+            DirectDialer::new().with_filter(Arc::new(HostFilter::Block(vec!["example.invalid"
+                .parse::<FilterRule>()
+                .unwrap()])));
+        let _stream = unrelated
+            .connect("127.0.0.1", port, Duration::from_secs(5))
+            .await
+            .unwrap();
     }
 }

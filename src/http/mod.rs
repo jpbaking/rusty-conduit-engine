@@ -63,7 +63,7 @@ use tokio_util::task::TaskTracker;
 use crate::logging::{log_debug, AccessLogger, HttpAccessRecord, Logger};
 use crate::router::{RouteDecision, RouteRequest};
 use crate::routing::{
-    resolve_route_async, Inbound, RouteResolver, RoutingCounters, TrafficTracker,
+    resolve_route_async, Inbound, PinnedRouting, RouteResolver, RoutingCounters, TrafficTracker,
 };
 use crate::server::{Connection, RoutingState, SharedRouting};
 use crate::upstream::DialError;
@@ -264,7 +264,7 @@ impl HttpProxy {
 pub(crate) struct RequestCtx {
     pub(crate) proxy: HttpProxy,
     /// Resolver pinned when the connection was accepted.
-    pub(crate) route: Arc<dyn RouteResolver>,
+    pub(crate) route: PinnedRouting,
     /// Dialing snapshot of [`Self::route`].
     pub(crate) state: Arc<RoutingState>,
     pub(crate) peer: SocketAddr,
@@ -304,7 +304,7 @@ impl RequestCtx {
             );
         };
         let state = Arc::clone(&self.state);
-        let route = Arc::clone(&self.route);
+        let route = self.route.clone();
         let live = Arc::clone(&self.proxy.resolver);
         let route_req = RouteRequest {
             inbound: Inbound::Http,
@@ -313,23 +313,22 @@ impl RequestCtx {
             scheme: Some("https"),
             url: None,
         };
-        let decision =
-            match resolve_route_async(route.as_ref(), &route_req, state.connect_timeout).await {
-                Ok(d) => d,
-                Err(denied) => {
-                    let mut guard = self.access_guard("https", true, "CONNECT", target.authority());
-                    guard.set_status(StatusCode::FORBIDDEN);
-                    self.proxy.logger.info(format!(
-                        "CONNECT {target} from {} denied by filter: {denied}",
-                        self.peer
-                    ));
-                    return self.error(
-                        StatusCode::FORBIDDEN,
-                        "destination not allowed",
-                        Some(&target.authority()),
-                    );
-                }
-            };
+        let decision = match resolve_route_async(&route, &route_req, state.connect_timeout).await {
+            Ok(d) => d,
+            Err(denied) => {
+                let mut guard = self.access_guard("https", true, "CONNECT", target.authority());
+                guard.set_status(StatusCode::FORBIDDEN);
+                self.proxy.logger.info(format!(
+                    "CONNECT {target} from {} denied by filter: {denied}",
+                    self.peer
+                ));
+                return self.error(
+                    StatusCode::FORBIDDEN,
+                    "destination not allowed",
+                    Some(&target.authority()),
+                );
+            }
+        };
         if decision.bypass_mitm || mitm.should_bypass(&target.host) {
             return tunnel::handle_resolved(self, req, target, decision).await;
         }

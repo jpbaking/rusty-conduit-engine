@@ -173,11 +173,9 @@ fn main() {
             let toml_text = build_config_toml(n, kind);
             let parsed: BenchFile =
                 toml::from_str(&toml_text).expect("generated benchmark TOML must parse");
-            let input = RoutingInput {
-                profiles: parsed.profiles,
-                routing: parsed.routing,
-                ..RoutingInput::default()
-            };
+            let mut input = RoutingInput::default();
+            input.profiles = parsed.profiles;
+            input.routing = parsed.routing;
 
             let compile_start = Instant::now();
             let router = Router::from_input(&input).expect("generated routing config must compile");

@@ -137,10 +137,8 @@ fn snap(active: u64, bytes_in: u64, bytes_out: u64, hits: u64) -> TrafficSnapsho
 
 #[tokio::test]
 async fn engines_update_profile_and_rule_counters() {
-    let input = RoutingInput {
-        routing: toml::from_str::<RoutingConfig>(ROUTING).unwrap(),
-        ..RoutingInput::default()
-    };
+    let mut input = RoutingInput::default();
+    input.routing = toml::from_str::<RoutingConfig>(ROUTING).unwrap();
     input.validate().unwrap();
     let state = RoutingState::from_input(&input, DialerOptions::default())
         .unwrap()

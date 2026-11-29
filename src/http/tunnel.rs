@@ -60,28 +60,23 @@ pub(crate) async fn handle(ctx: &RequestCtx, req: Request<Incoming>) -> Response
         scheme: Some("https"),
         url: None,
     };
-    let decision = match resolve_route_async(
-        ctx.route.as_ref(),
-        &route_req,
-        ctx.state.connect_timeout,
-    )
-    .await
-    {
-        Ok(d) => d,
-        Err(denied) => {
-            let mut guard = ctx.access_guard("https", false, "CONNECT", authority);
-            guard.set_status(StatusCode::FORBIDDEN);
-            logger.info(format!(
-                "CONNECT {target} from {} denied by filter: {denied}",
-                ctx.peer
-            ));
-            return ctx.error(
-                StatusCode::FORBIDDEN,
-                "destination not allowed",
-                Some(page.as_str()),
-            );
-        }
-    };
+    let decision =
+        match resolve_route_async(&ctx.route, &route_req, ctx.state.connect_timeout).await {
+            Ok(d) => d,
+            Err(denied) => {
+                let mut guard = ctx.access_guard("https", false, "CONNECT", authority);
+                guard.set_status(StatusCode::FORBIDDEN);
+                logger.info(format!(
+                    "CONNECT {target} from {} denied by filter: {denied}",
+                    ctx.peer
+                ));
+                return ctx.error(
+                    StatusCode::FORBIDDEN,
+                    "destination not allowed",
+                    Some(page.as_str()),
+                );
+            }
+        };
     handle_resolved(ctx, req, target, decision).await
 }
 

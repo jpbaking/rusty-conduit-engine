@@ -182,10 +182,8 @@ async fn start_proxy(handlers: EngineHandlers) -> (std::net::SocketAddr, Cancell
 }
 
 async fn handlers(page: Option<ErrorPageTemplate>) -> EngineHandlers {
-    let input = RoutingInput {
-        routing: toml::from_str::<RoutingConfig>(ROUTING).unwrap(),
-        ..RoutingInput::default()
-    };
+    let mut input = RoutingInput::default();
+    input.routing = toml::from_str::<RoutingConfig>(ROUTING).unwrap();
     input.validate().unwrap();
     let state = RoutingState::from_input(&input, DialerOptions::default())
         .unwrap()
@@ -426,9 +424,7 @@ async fn mitm_proxy(
         Some(p) => mitm.interceptor.with_error_page(p),
         None => mitm.interceptor,
     };
-    let handlers = handlers(engine_page)
-        .await
-        .with_mitm(Arc::new(interceptor), false);
+    let handlers = handlers(engine_page).await.with_mitm(Arc::new(interceptor));
     let (proxy, token) = start_proxy(handlers).await;
     (origin_port, proxy, token, mitm_ca_der)
 }

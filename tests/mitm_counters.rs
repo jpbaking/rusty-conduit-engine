@@ -131,7 +131,7 @@ async fn mitm_from_pem_bytes_counts_decrypted_requests() {
     .await
     .unwrap();
     let handlers = EngineHandlers::from_resolver(state.shared(), access, logger.clone())
-        .with_mitm(Arc::new(mitm.interceptor), false);
+        .with_mitm(Arc::new(mitm.interceptor));
     let server = Server::bind(
         ListenPlan::Separate {
             http: Some("127.0.0.1:0".parse().unwrap()),
@@ -212,10 +212,8 @@ async fn bypass_mitm_rule_tunnels_opaquely_while_mitm_is_enabled() {
     )
     .unwrap();
 
-    let mut input = RoutingInput {
-        mitm_enabled: true,
-        ..RoutingInput::default()
-    };
+    let mut input = RoutingInput::default();
+    input.mitm_enabled = true;
     input.routing.rules.push(RuleConfig {
         name: Some("bypass-localhost".to_string()),
         inbound: None,
@@ -256,7 +254,7 @@ async fn bypass_mitm_rule_tunnels_opaquely_while_mitm_is_enabled() {
         sink_records.lock().unwrap().push(rec.clone());
     }));
     let handlers = EngineHandlers::from_resolver(state.shared(), access, logger.clone())
-        .with_mitm(Arc::new(mitm.interceptor), false);
+        .with_mitm(Arc::new(mitm.interceptor));
     let server = Server::bind(
         ListenPlan::Separate {
             http: Some("127.0.0.1:0".parse().unwrap()),
@@ -337,10 +335,8 @@ async fn mitm_bypass_hosts_tunnels_opaquely_without_routing_rule() {
     let mut origin_roots = RootCertStore::empty();
     origin_roots.add(origin_ca.clone()).unwrap();
     let upstream = client_config_with_roots(crypto_provider(), origin_roots.clone()).unwrap();
-    let opts = MitmOptions {
-        bypass_hosts: vec!["localhost".parse().unwrap()],
-        ..MitmOptions::default()
-    };
+    let mut opts = MitmOptions::default();
+    opts.bypass_hosts = vec!["localhost".parse().unwrap()];
     let mitm = MitmState::from_pem_bytes_with_upstream(
         mitm_cert.as_bytes(),
         mitm_key.as_bytes(),
@@ -366,7 +362,7 @@ async fn mitm_bypass_hosts_tunnels_opaquely_without_routing_rule() {
         sink_records.lock().unwrap().push(rec.clone());
     }));
     let handlers = EngineHandlers::from_resolver(state.shared(), access, logger.clone())
-        .with_mitm(Arc::new(mitm.interceptor), false);
+        .with_mitm(Arc::new(mitm.interceptor));
     let server = Server::bind(
         ListenPlan::Separate {
             http: Some("127.0.0.1:0".parse().unwrap()),

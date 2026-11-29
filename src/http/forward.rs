@@ -189,18 +189,17 @@ pub(crate) async fn handle(ctx: &RequestCtx, req: Request<Incoming>) -> Response
         scheme: Some("http"),
         url: Some(&absolute),
     };
-    let decision =
-        match resolve_route_async(ctx.route.as_ref(), &route_req, state.connect_timeout).await {
-            Ok(d) => d,
-            Err(denied) => {
-                guard.set_status(StatusCode::FORBIDDEN);
-                logger.info(format!(
-                    "request {absolute} from {} denied by filter: {denied}",
-                    ctx.peer
-                ));
-                return ctx.error(StatusCode::FORBIDDEN, "destination not allowed", page);
-            }
-        };
+    let decision = match resolve_route_async(&ctx.route, &route_req, state.connect_timeout).await {
+        Ok(d) => d,
+        Err(denied) => {
+            guard.set_status(StatusCode::FORBIDDEN);
+            logger.info(format!(
+                "request {absolute} from {} denied by filter: {denied}",
+                ctx.peer
+            ));
+            return ctx.error(StatusCode::FORBIDDEN, "destination not allowed", page);
+        }
+    };
     let rule = decision.rule_label().to_string();
     let chain = match forward_chain(&state, &decision.targets) {
         Ok(c) => c.with_logger(logger.clone()),

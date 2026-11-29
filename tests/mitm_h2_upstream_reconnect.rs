@@ -260,7 +260,7 @@ async fn h2_client_via_mitm(
     .await
     .unwrap();
     let handlers = EngineHandlers::from_resolver(state.shared(), access, logger.clone())
-        .with_mitm(Arc::new(mitm.interceptor), false);
+        .with_mitm(Arc::new(mitm.interceptor));
     let server = Server::bind(
         ListenPlan::Separate {
             http: Some("127.0.0.1:0".parse().unwrap()),

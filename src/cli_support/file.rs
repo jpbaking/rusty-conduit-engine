@@ -103,6 +103,7 @@ pub struct FileLoggingConfig {
 /// MITM values from the command line or environment, before the file is merged. Empty lists
 /// and `None` mean "not given".
 #[derive(Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct MitmCliValues {
     pub ca_cert: Option<PathBuf>,
     pub ca_key: Option<PathBuf>,
@@ -211,6 +212,7 @@ pub fn merge_mitm(
 
 /// Logging values from the command line or environment, before the file is merged.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct LoggingCliValues {
     pub level: Option<LogLevel>,
     pub format: Option<LogFormat>,

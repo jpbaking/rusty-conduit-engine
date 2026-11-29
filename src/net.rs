@@ -16,7 +16,9 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{lookup_host, TcpStream};
 use tokio::time::Instant;
 
-use crate::filter::{access_denied_error, normalize_domain, AccessDenied, HostFilter};
+use crate::filter::{
+    access_denied_error, normalize_domain, AccessDenied, CompiledFilter, HostFilter,
+};
 
 /// Default timeout for establishing an upstream TCP connection.
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -132,13 +134,73 @@ pub async fn connect_upstream_filtered(
     filter: Option<&HostFilter>,
     keepalive: Option<&KeepaliveSettings>,
 ) -> io::Result<TcpStream> {
+    connect_with_filter(host, port, timeout, filter.map(DialFilter::Scan), keepalive).await
+}
+
+/// Like [`connect_upstream_filtered`], answering domain rules from the compiled index.
+pub(crate) async fn connect_upstream_compiled(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+    filter: Option<&CompiledFilter>,
+    keepalive: Option<&KeepaliveSettings>,
+) -> io::Result<TcpStream> {
+    connect_with_filter(
+        host,
+        port,
+        timeout,
+        filter.map(DialFilter::Compiled),
+        keepalive,
+    )
+    .await
+}
+
+/// Whether to check a destination through the scanning [`HostFilter`] or the indexed
+/// [`CompiledFilter`]; both give identical domain decisions.
+#[derive(Clone, Copy)]
+enum DialFilter<'a> {
+    Scan(&'a HostFilter),
+    Compiled(&'a CompiledFilter),
+}
+
+impl<'a> DialFilter<'a> {
+    fn host_filter(self) -> &'a HostFilter {
+        match self {
+            DialFilter::Scan(f) => f,
+            DialFilter::Compiled(c) => c.host_filter(),
+        }
+    }
+
+    fn domain_allowed(self, domain: &str) -> bool {
+        match self {
+            DialFilter::Scan(f) => f.allow_rules().iter().any(|r| r.matches_domain(domain)),
+            DialFilter::Compiled(c) => c.domain_allowed(domain),
+        }
+    }
+
+    fn domain_blocked(self, domain: &str) -> bool {
+        match self {
+            DialFilter::Scan(f) => f.block_rules().iter().any(|r| r.matches_domain(domain)),
+            DialFilter::Compiled(c) => c.domain_blocked(domain),
+        }
+    }
+}
+
+/// Shared dial body: check the destination against `filter` (if any), then resolve and dial.
+async fn connect_with_filter(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+    filter: Option<DialFilter<'_>>,
+    keepalive: Option<&KeepaliveSettings>,
+) -> io::Result<TcpStream> {
     let host = host
         .strip_prefix('[')
         .and_then(|h| h.strip_suffix(']'))
         .unwrap_or(host);
 
     let deadline = Instant::now() + timeout;
-    let Some(filter) = filter else {
+    let Some(f) = filter else {
         if let Ok(ip) = host.parse::<IpAddr>() {
             let stream =
                 tokio::time::timeout(timeout, TcpStream::connect(SocketAddr::new(ip, port)))
@@ -151,6 +213,8 @@ pub async fn connect_upstream_filtered(
         return prepare_upstream(stream, keepalive);
     };
 
+    let filter = f.host_filter();
+
     if let Ok(ip) = host.parse::<IpAddr>() {
         filter.check_ip(ip).map_err(access_denied_error)?;
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -161,14 +225,8 @@ pub async fn connect_upstream_filtered(
     }
 
     let domain = normalize_domain(host);
-    let domain_allowed = filter
-        .allow_rules()
-        .iter()
-        .any(|r| r.matches_domain(&domain));
-    let domain_blocked = filter
-        .block_rules()
-        .iter()
-        .any(|r| r.matches_domain(&domain));
+    let domain_allowed = f.domain_allowed(&domain);
+    let domain_blocked = f.domain_blocked(&domain);
     match filter {
         HostFilter::Block(_) if domain_blocked => {
             return Err(access_denied_error(AccessDenied(format!(
@@ -800,5 +858,68 @@ mod tests {
         .await
         .unwrap();
         accept.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn dial_filter_compiled_agrees_with_scan() {
+        use crate::filter::{CompiledFilter, FilterRule};
+
+        let rules: Vec<FilterRule> = [
+            "example.com",
+            "*.corp.example",
+            "*.example.org",
+            "10.0.0.0/8",
+            "::1",
+        ]
+        .iter()
+        .map(|r| r.parse().unwrap())
+        .collect();
+
+        let exceptions: Vec<FilterRule> = ["api.corp.example", "example.org"]
+            .iter()
+            .map(|r| r.parse().unwrap())
+            .collect();
+
+        let filters = [
+            HostFilter::Allow(rules.clone()),
+            HostFilter::Block(rules.clone()),
+            HostFilter::BlockExcept {
+                block: rules.clone(),
+                allow: exceptions,
+            },
+        ];
+
+        let hosts = [
+            "example.com",
+            "www.example.com",
+            "corp.example",
+            "a.corp.example",
+            "b.a.corp.example",
+            "api.corp.example",
+            "example.org",
+            "x.example.org",
+            "localhost",
+            "10.1.2.3",
+            "EXAMPLE.com.",
+            "",
+        ];
+
+        for filter in &filters {
+            let compiled = CompiledFilter::new(filter.clone());
+            let mode = filter.mode_str();
+            for host in hosts {
+                let normalized = normalize_domain(host);
+                assert_eq!(
+                    DialFilter::Compiled(&compiled).domain_allowed(&normalized),
+                    DialFilter::Scan(filter).domain_allowed(&normalized),
+                    "allowed {mode} {host:?} -> {normalized:?}"
+                );
+                assert_eq!(
+                    DialFilter::Compiled(&compiled).domain_blocked(&normalized),
+                    DialFilter::Scan(filter).domain_blocked(&normalized),
+                    "blocked {mode} {host:?} -> {normalized:?}"
+                );
+            }
+        }
     }
 }

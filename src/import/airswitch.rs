@@ -82,6 +82,7 @@ fn list(names: &[String]) -> String {
 
 /// Import options.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct ImportOptions {
     /// SwitchProfile to import as `[routing]` (`--profile`).
     pub profile: Option<String>,

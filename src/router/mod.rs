@@ -18,6 +18,7 @@
 //! unified default, else `direct`.
 
 pub mod condition;
+mod index;
 pub mod validate;
 
 use std::collections::{BTreeMap, HashMap};
@@ -189,140 +190,14 @@ fn rule_fingerprint(rule: &RuleConfig) -> u64 {
     h.finish()
 }
 
-/// A run of consecutive host-only rules (see `RuleMatcher::host_only`), indexed by host key
-/// with the lowest rule index per key so the first match keeps rule order.
-#[derive(Debug, Clone, Default)]
-struct HostRun {
-    /// Rule index range `start..end` in the table.
-    start: usize,
-    end: usize,
-    exact: HashMap<String, usize>,
-    apex_and_subdomains: HashMap<String, usize>,
-    subdomains: HashMap<String, usize>,
-    /// Lowest index of a rule with a `*` pattern.
-    any: Option<usize>,
-    /// Rules (ascending) whose residual patterns need their own matcher.
-    residual: Vec<usize>,
-}
-
-impl HostRun {
-    fn add(&mut self, index: usize, keys: &condition::HostOnly<'_>) {
-        self.end = index + 1;
-        let condition::HostOnly::Keys {
-            exact,
-            apex_and_subdomains,
-            subdomains,
-            any,
-            residual,
-        } = keys
-        else {
-            return;
-        };
-        let keep = |map: &mut HashMap<String, usize>, key: &str| {
-            map.entry(key.to_string()).or_insert(index);
-        };
-        for k in exact {
-            keep(&mut self.exact, k);
-        }
-        for k in apex_and_subdomains {
-            keep(&mut self.apex_and_subdomains, k);
-        }
-        for k in subdomains {
-            keep(&mut self.subdomains, k);
-        }
-        if *any && self.any.is_none() {
-            self.any = Some(index);
-        }
-        if *residual {
-            self.residual.push(index);
-        }
-    }
-
-    /// Lowest index of a rule in this run that matches, for a lowercase ASCII host.
-    fn first_match(&self, rules: &[CompiledRule], ctx: &MatchContext<'_>) -> Option<usize> {
-        let host = ctx.host;
-        let mut best = self.any;
-        let mut consider = |hit: Option<&usize>| {
-            if let Some(&i) = hit {
-                best = Some(best.map_or(i, |b| b.min(i)));
-            }
-        };
-        consider(self.exact.get(host));
-        consider(self.apex_and_subdomains.get(host));
-        if !self.apex_and_subdomains.is_empty() || !self.subdomains.is_empty() {
-            for (i, b) in host.bytes().enumerate() {
-                if b == b'.' {
-                    let suffix = &host[i + 1..];
-                    consider(self.apex_and_subdomains.get(suffix));
-                    consider(self.subdomains.get(suffix));
-                }
-            }
-        }
-        for &i in &self.residual {
-            if best.is_some_and(|b| b <= i) {
-                break;
-            }
-            if rules[i].matcher.matches(ctx) {
-                return Some(i);
-            }
-        }
-        best
-    }
-}
-
-/// A table split into indexed host-only runs and rules evaluated one by one.
-#[derive(Debug, Clone)]
-enum Segment {
-    Run(HostRun),
-    /// Rules `start..end`, evaluated one by one.
-    Linear(usize, usize),
-}
-
-/// Host-only runs shorter than this are scanned (the index costs more than it saves).
-const MIN_INDEXED_RUN: usize = 8;
-
-fn segments(rules: &[CompiledRule]) -> Vec<Segment> {
-    let mut out: Vec<Segment> = Vec::new();
-    let mut run: Option<HostRun> = None;
-    // Append `start..end` to a trailing linear segment, or start one.
-    fn linear(out: &mut Vec<Segment>, start: usize, end: usize) {
-        match out.last_mut() {
-            Some(Segment::Linear(_, e)) if *e == start => *e = end,
-            _ => out.push(Segment::Linear(start, end)),
-        }
-    }
-    let flush = |run: &mut Option<HostRun>, out: &mut Vec<Segment>| {
-        if let Some(r) = run.take() {
-            if r.end - r.start >= MIN_INDEXED_RUN {
-                out.push(Segment::Run(r));
-            } else {
-                linear(out, r.start, r.end);
-            }
-        }
-    };
-    for (i, rule) in rules.iter().enumerate() {
-        match rule.matcher.host_only() {
-            Some(keys) => run
-                .get_or_insert_with(|| HostRun {
-                    start: i,
-                    end: i,
-                    ..HostRun::default()
-                })
-                .add(i, &keys),
-            None => {
-                flush(&mut run, &mut out);
-                linear(&mut out, i, i + 1);
-            }
-        }
-    }
-    flush(&mut run, &mut out);
-    out
-}
+/// Tables shorter than this are scanned (the index costs more than it saves).
+const MIN_INDEXED_RULES: usize = 8;
 
 #[derive(Debug, Clone)]
 struct Table {
     kind: TableKind,
-    segments: Vec<Segment>,
+    /// `None` for short tables, which are scanned.
+    index: Option<index::RuleIndex>,
     rules: Vec<CompiledRule>,
     default: Option<Vec<String>>,
     inherit: bool,
@@ -362,7 +237,8 @@ impl Table {
             .collect();
         Ok(Self {
             kind,
-            segments: segments(&rules),
+            index: (rules.len() >= MIN_INDEXED_RULES)
+                .then(|| index::RuleIndex::new(rules.iter().map(|r| &r.matcher))),
             has_url_rules: rules.iter().any(|r| r.matcher.has_url_conditions()),
             has_dns_rules: rules.iter().any(|r| r.matcher.needs_dns()),
             rules,
@@ -371,27 +247,19 @@ impl Table {
         })
     }
 
-    /// The first rule that matches, in rule order. Indexed runs answer ASCII hosts from
-    /// their maps; any other host scans the run, so results equal [`Self::first_match_linear`].
+    /// The first rule that matches, in rule order: from the index when the table has one
+    /// and the request allows it, otherwise by scanning. Both give the same answer.
     fn first_match(&self, ctx: &MatchContext<'_>) -> Option<(usize, &CompiledRule)> {
-        let indexable = ctx.host.is_ascii() && !ctx.host.bytes().any(|b| b.is_ascii_uppercase());
-        for segment in &self.segments {
-            let scan = |start: usize, end: usize| {
-                self.rules[start..end]
-                    .iter()
-                    .position(|r| r.matcher.matches(ctx))
-                    .map(|p| start + p)
-            };
-            let hit = match segment {
-                Segment::Linear(start, end) => scan(*start, *end),
-                Segment::Run(run) if indexable => run.first_match(&self.rules, ctx),
-                Segment::Run(run) => scan(run.start, run.end),
-            };
-            if let Some(i) = hit {
-                return Some((i, &self.rules[i]));
-            }
-        }
-        None
+        let indexed = self.index.as_ref().and_then(|index| {
+            index
+                .first_match(ctx, |i| self.rules[i].matcher.matches(ctx))
+                .ok()
+        });
+        let hit = match indexed {
+            Some(hit) => hit,
+            None => self.rules.iter().position(|r| r.matcher.matches(ctx)),
+        };
+        hit.map(|i| (i, &self.rules[i]))
     }
 
     /// The reference: every rule in order.
@@ -798,28 +666,44 @@ mod tests {
                 String::from("[profiles.p]\ntype = \"http\"\nhost = \"h\"\nport = 1\n\n");
             for i in 0..1200u64 {
                 let n = name(&mut state);
-                let body = match next(&mut state) % 14 {
+                let body = match next(&mut state) % 26 {
                     0..=3 => format!("host = \"{n}\""),
-                    4..=6 => format!("host_wildcard = \"*.{n}\""),
-                    7 => format!("host_wildcard = \"**.{n}\""),
-                    8 => format!("host_wildcard = [\"{n}\", \"dev-*.{n}\"]"),
-                    9 => format!("host = \"{n}\"\ndisabled = true"),
-                    10 if i % 97 == 0 => "host_wildcard = \"*\"".to_string(),
-                    10 => format!("host_wildcard = \"h?st.{n}\""),
-                    11 if i % 151 == 0 => "match_all = true".to_string(),
-                    11 => format!("host = \"{n}\"\nport = 443"),
-                    12 => format!("host_regex = \"^{n}$\""),
-                    _ => format!("host = [\"{n}\", \"z.{n}\", \"y.{n}\"]"),
+                    4..=5 => format!("host_wildcard = \"*.{n}\""),
+                    6 => format!("host_wildcard = \"**.{n}\""),
+                    7 => format!("host_wildcard = [\"{n}\", \"dev-*.{n}\"]"),
+                    8 => format!("host = \"{n}\"\ndisabled = true"),
+                    9 if i % 97 == 0 => "host_wildcard = \"*\"".to_string(),
+                    9 => format!("host_wildcard = \"h?st.{n}\""),
+                    10 if i % 151 == 0 => "match_all = true".to_string(),
+                    10 => format!("host = \"{n}\"\nport = 443"),
+                    11 => format!("host_regex = \"^{n}$\""),
+                    12 => format!("host_regex = [\"^x\\\\.{n}$\", \"^{n}\\\\.lan$\"]\nport = 80"),
+                    13 => format!("host = [\"{n}\", \"z.{n}\", \"y.{n}\"]"),
+                    14 => format!("url_wildcard = \"*://{n}/*\""),
+                    15 => format!("url_wildcard = [\"http://{n}/*\", \"https://x.{n}/p*\"]"),
+                    16 => format!("url_wildcard = \"*://*.{n}/*\""),
+                    17 => format!("url_wildcard = \"*://{n}*\""),
+                    18 => format!("url_regex = \"^https?://{n}/\""),
+                    19 => format!("keyword = \"{n}\""),
+                    20 => format!("url_wildcard = \"*://{n}/*\"\ndisabled = true"),
+                    21 => format!("cidr = \"10.{}.0.0/16\"", next(&mut state) % 4),
+                    22 => format!(
+                        "cidr = \"10.{}.0.0/16\"\nresolve_dns = true",
+                        next(&mut state) % 4
+                    ),
+                    23 => format!("host = \"{n}\"\nurl_wildcard = \"*://{n}/*\""),
+                    24 => format!(
+                        "host_levels = {{ min = {} }}\nport = 443",
+                        next(&mut state) % 3
+                    ),
+                    _ => format!("inbound = \"socks\"\nhost_wildcard = \"*.{n}\""),
                 };
                 text.push_str(&format!("[[routing.rules]]\n{body}\ntarget = \"p\"\n\n"));
             }
             let r = router(&text);
             assert!(
-                r.unified
-                    .segments
-                    .iter()
-                    .any(|s| matches!(s, Segment::Run(_))),
-                "the generated table must contain indexed runs"
+                r.unified.index.is_some(),
+                "the generated table must be indexed"
             );
             let mut hosts: Vec<String> = (0..3000).map(|_| name(&mut state)).collect();
             hosts.extend(
@@ -833,25 +717,75 @@ mod tests {
                 ]
                 .map(String::from),
             );
+            hosts.extend(["10.1.2.3", "10.3.0.9", "192.0.2.1"].map(String::from));
+            let resolved: [IpAddr; 1] = ["10.2.0.1".parse().unwrap()];
             for host in &hosts {
-                for port in [80u16, 443] {
-                    let ctx = MatchContext::new(
-                        Inbound::Http,
-                        host,
-                        port,
-                        None,
-                        None,
-                        &NOON,
-                        &SliceResolver(&[]),
-                    );
-                    assert_eq!(
-                        r.unified.first_match(&ctx).map(|(i, _)| i),
-                        r.unified.first_match_linear(&ctx).map(|(i, _)| i),
-                        "seed {seed} host {host:?} port {port}"
-                    );
+                let urls = [
+                    None,
+                    Some(format!("http://{host}/p")),
+                    Some(format!("https://x.{host}/p?q=1")),
+                    Some(format!("http://evil.lan/?u=://{host}/")),
+                    Some(format!("https://{host}:8443/")),
+                    Some(format!("http://{host}")),
+                ];
+                for url in &urls {
+                    for (inbound, port) in [(Inbound::Http, 80u16), (Inbound::Socks, 443)] {
+                        for ips in [&[][..], &resolved[..]] {
+                            let resolver = SliceResolver(ips);
+                            let ctx = MatchContext::new(
+                                inbound,
+                                host,
+                                port,
+                                None,
+                                url.as_deref(),
+                                &NOON,
+                                &resolver,
+                            );
+                            assert_eq!(
+                                r.unified.first_match(&ctx).map(|(i, _)| i),
+                                r.unified.first_match_linear(&ctx).map(|(i, _)| i),
+                                "seed {seed} host {host:?} url {url:?} {inbound:?} port {port} ips {ips:?}"
+                            );
+                        }
+                    }
                 }
             }
         }
+    }
+
+    /// The index tries candidates in rule order, so a `resolve_dns` rule after the first
+    /// match is never evaluated (no DNS lookup the linear scan would not make).
+    #[test]
+    fn indexed_first_match_resolves_dns_only_when_the_scan_would() {
+        struct Counting(std::sync::atomic::AtomicU32);
+        impl Resolver for Counting {
+            fn resolve(&self, _host: &str, _port: u16) -> Vec<IpAddr> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                vec!["10.0.0.1".parse().unwrap()]
+            }
+        }
+        let mut text = String::from("[[routing.rules]]\nhost = \"a.lan\"\ntarget = \"direct\"\n");
+        for i in 0..20 {
+            text.push_str(&format!(
+                "[[routing.rules]]\nhost = \"h{i}.lan\"\ntarget = \"direct\"\n"
+            ));
+        }
+        text.push_str(
+            "[[routing.rules]]\ncidr = \"10.0.0.0/8\"\nresolve_dns = true\ntarget = \"direct\"\n",
+        );
+        let r = router(&text);
+        assert!(r.unified.index.is_some());
+        let lookups = Counting(std::sync::atomic::AtomicU32::new(0));
+        let ctx = MatchContext::new(Inbound::Http, "a.lan", 80, None, None, &NOON, &lookups);
+        assert_eq!(r.unified.first_match(&ctx).map(|(i, _)| i), Some(0));
+        assert_eq!(
+            lookups.0.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "no lookup before the first match"
+        );
+        let ctx = MatchContext::new(Inbound::Http, "b.lan", 80, None, None, &NOON, &lookups);
+        assert_eq!(r.unified.first_match(&ctx).map(|(i, _)| i), Some(21));
+        assert_eq!(lookups.0.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 
     fn route(r: &Router, inbound: Inbound, host: &str, port: u16) -> RouteDecision {

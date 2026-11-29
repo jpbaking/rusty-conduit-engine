@@ -27,6 +27,7 @@ pub const MAX_RESPONSE_HEADER: usize = 16 * 1024;
 
 /// TLS settings for an `https` proxy.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct TlsOptions {
     /// Accept any proxy certificate (`tls_insecure_skip_verify = true`).
     pub insecure_skip_verify: bool,

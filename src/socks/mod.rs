@@ -299,17 +299,16 @@ impl SocksProxy {
         let host = target.dial_host();
         let proto = session.proto;
         let route_req = RouteRequest::new(Inbound::Socks, &host, target.port);
-        let decision =
-            match resolve_route_async(route.as_ref(), &route_req, state.connect_timeout).await {
-                Ok(d) => d,
-                Err(denied) => {
-                    self.logger.info(format!(
-                        "{proto} {target} from {} denied by filter: {denied}",
-                        session.client
-                    ));
-                    return Some(Err(Failure::NotAllowed));
-                }
-            };
+        let decision = match resolve_route_async(&route, &route_req, state.connect_timeout).await {
+            Ok(d) => d,
+            Err(denied) => {
+                self.logger.info(format!(
+                    "{proto} {target} from {} denied by filter: {denied}",
+                    session.client
+                ));
+                return Some(Err(Failure::NotAllowed));
+            }
+        };
         session.rule = decision.rule_label().to_string();
         session.profile = decision.profile_label();
         session.upstream = state.first_upstream(&decision);

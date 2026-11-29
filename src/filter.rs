@@ -401,6 +401,23 @@ impl CompiledFilter {
         self.filter
             .check_host_with(host, |d| self.allow.matches(d), |d| self.block.matches(d))
     }
+
+    /// The underlying [`HostFilter`] this compiled filter wraps.
+    pub(crate) fn host_filter(&self) -> &HostFilter {
+        &self.filter
+    }
+
+    /// Same answer as scanning the allow rules with `FilterRule::matches_domain` for a
+    /// normalized domain.
+    pub(crate) fn domain_allowed(&self, domain: &str) -> bool {
+        self.allow.matches(domain)
+    }
+
+    /// Same answer as scanning the block rules with `FilterRule::matches_domain` for a
+    /// normalized domain.
+    pub(crate) fn domain_blocked(&self, domain: &str) -> bool {
+        self.block.matches(domain)
+    }
 }
 
 pub(crate) fn normalize_domain(host: &str) -> String {

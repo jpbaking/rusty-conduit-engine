@@ -195,13 +195,9 @@ impl EngineHandlers {
         self
     }
 
-    /// Enable HTTPS interception on the HTTP engine; with `socks_block_web`
-    /// also install the SOCKS [`WebGuard`].
-    pub fn with_mitm(mut self, interceptor: Arc<MitmInterceptor>, socks_block_web: bool) -> Self {
+    /// Enable HTTPS interception on the HTTP engine.
+    pub fn with_mitm(mut self, interceptor: Arc<MitmInterceptor>) -> Self {
         self.http = self.http.with_mitm(interceptor);
-        if socks_block_web {
-            self = self.with_socks_block_web();
-        }
         self
     }
 
@@ -273,6 +269,7 @@ pub const DEFAULT_MAX_CONNECTIONS: usize = 4096;
 
 /// Listener settings, independent of how a CLI loads its configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ServerOptions {
     pub bind: IpAddr,
     /// HTTP/HTTPS listener port (`0` disables it).

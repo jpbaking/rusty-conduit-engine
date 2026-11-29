@@ -962,7 +962,12 @@ pub enum Condition {
     Weekday([bool; 7]),
     /// Inclusive minute-of-day windows; `start > end` wraps around midnight.
     Time(Vec<(u16, u16)>),
-    UrlWildcard(Regex),
+    /// `url_wildcard` patterns as one regex. `hosts` holds each pattern's literal host (see
+    /// [`url_wildcard_host`]) when every pattern has one, for the router's first-match index.
+    UrlWildcard {
+        re: Regex,
+        hosts: Option<Vec<String>>,
+    },
     UrlRegex(Vec<Regex>),
     Keyword(Vec<String>),
 }
@@ -972,7 +977,7 @@ impl Condition {
     pub fn is_url_condition(&self) -> bool {
         matches!(
             self,
-            Self::UrlWildcard(_) | Self::UrlRegex(_) | Self::Keyword(_)
+            Self::UrlWildcard { .. } | Self::UrlRegex(_) | Self::Keyword(_)
         )
     }
 
@@ -1009,7 +1014,7 @@ impl Condition {
                     }
                 })
             }
-            Self::UrlWildcard(re) => ctx.url.is_some_and(|u| re.is_match(u)),
+            Self::UrlWildcard { re, .. } => ctx.url.is_some_and(|u| re.is_match(u)),
             Self::UrlRegex(res) => ctx.url.is_some_and(|u| res.iter().any(|re| re.is_match(u))),
             Self::Keyword(words) => ctx
                 .url
@@ -1026,54 +1031,85 @@ pub struct RuleMatcher {
     pub disabled: bool,
 }
 
-/// The host keys of a rule whose only condition is `host` or `host_wildcard` (see
-/// [`RuleMatcher::host_only`]), for the router's first-match index.
-pub(crate) enum HostOnly<'a> {
+/// What a rule's conditions guarantee about the requests it can match, for the router's
+/// first-match index (see [`RuleMatcher::gate`]). Each variant is a necessary condition:
+/// the rule's matcher still decides.
+pub(crate) enum Gate<'a> {
     /// A disabled rule: never matches.
     Never,
-    Keys {
-        /// Exact names (`host` values and plain `host_wildcard` patterns).
+    /// Matches only these lowercase ASCII hosts: exact names, `*.d` (`d` and its
+    /// subdomains), `**.d` (subdomains of `d` only).
+    Host {
         exact: Vec<&'a str>,
-        /// `*.d`: `d` and its subdomains.
         apex_and_subdomains: Vec<&'a str>,
-        /// `**.d`: subdomains of `d` only.
         subdomains: Vec<&'a str>,
-        /// A `*` pattern: matches every host.
-        any: bool,
-        /// Some patterns are only answered by the rule's own matcher.
-        residual: bool,
     },
+    /// Matches only hosts that one of these regexes matches.
+    #[cfg_attr(not(feature = "routing"), allow(dead_code))]
+    HostRegex(&'a [Regex]),
+    /// Matches only when the URL is visible and one of its `://` tokens is one of these.
+    UrlHost(&'a [String]),
+    /// Matches only when the host is an IP literal.
+    Ip,
+    /// Matches only when the URL is visible.
+    Url,
+    /// No guarantee.
+    Always,
 }
 
 impl RuleMatcher {
-    /// Classify this rule for the first-match index: `None` when it has any condition other
-    /// than a single `host` or `host_wildcard` (or is `match_all`), so it must be evaluated
-    /// on its own. The keys are lowercase ASCII; the index answers ASCII hosts only.
-    pub(crate) fn host_only(&self) -> Option<HostOnly<'_>> {
+    /// The strongest [`Gate`] this rule's conditions give, preferring host keys, then host
+    /// regexes, then URL host keys, then IP literals, then a visible URL.
+    pub(crate) fn gate(&self) -> Gate<'_> {
         if self.disabled {
-            return Some(HostOnly::Never);
+            return Gate::Never;
         }
-        if self.match_all {
-            return None;
+        let (mut host_regex, mut url_hosts, mut ip, mut url) = (None, None, false, false);
+        for c in &self.conditions {
+            match c {
+                Condition::Host(names) => {
+                    return Gate::Host {
+                        exact: names.iter().collect(),
+                        apex_and_subdomains: Vec::new(),
+                        subdomains: Vec::new(),
+                    }
+                }
+                Condition::HostWildcard(m) if !m.any && m.residual.is_none() => {
+                    return Gate::Host {
+                        exact: m.exact.iter().collect(),
+                        apex_and_subdomains: m.apex_and_subdomains.iter().collect(),
+                        subdomains: m.subdomains.iter().collect(),
+                    }
+                }
+                Condition::HostRegex(res) => host_regex = host_regex.or(Some(res.as_slice())),
+                Condition::UrlWildcard {
+                    hosts: Some(hosts), ..
+                } => url_hosts = url_hosts.or(Some(hosts.as_slice())),
+                Condition::Cidr {
+                    resolve_dns: false, ..
+                } => ip = true,
+                c if c.is_url_condition() => url = true,
+                _ => {}
+            }
         }
-        match self.conditions.as_slice() {
-            [Condition::Host(names)] => Some(HostOnly::Keys {
-                exact: names.iter().collect(),
-                apex_and_subdomains: Vec::new(),
-                subdomains: Vec::new(),
-                any: false,
-                residual: false,
-            }),
-            [Condition::HostWildcard(m)] => Some(HostOnly::Keys {
-                exact: m.exact.iter().collect(),
-                apex_and_subdomains: m.apex_and_subdomains.iter().collect(),
-                subdomains: m.subdomains.iter().collect(),
-                any: m.any,
-                residual: m.residual.is_some(),
-            }),
-            _ => None,
+        match (host_regex, url_hosts) {
+            (Some(res), _) => Gate::HostRegex(res),
+            (None, Some(hosts)) => Gate::UrlHost(hosts),
+            (None, None) if ip => Gate::Ip,
+            (None, None) if url => Gate::Url,
+            (None, None) => Gate::Always,
         }
     }
+}
+
+/// The literal host of a `url_wildcard` pattern: the text between its first `://` and the
+/// next `/`, when that text is not empty and has no `*` or `?`. Every URL the pattern
+/// matches then contains `://<host>/` (URL wildcards are case-sensitive), so `<host>` is the
+/// text after one of the URL's `://` up to the next `/`.
+fn url_wildcard_host(pattern: &str) -> Option<String> {
+    let rest = &pattern[pattern.find("://")? + 3..];
+    let host = &rest[..rest.find('/')?];
+    (!host.is_empty() && !host.contains(['*', '?'])).then(|| host.to_string())
 }
 
 impl RuleMatcher {
@@ -1162,11 +1198,10 @@ impl RuleMatcher {
         if let Some(v) = &rule.url_wildcard {
             let pats = split_patterns("url_wildcard", values("url_wildcard", v)?)?;
             let sources: Vec<String> = pats.iter().map(|p| shexp_to_regex(p, true)).collect();
-            c.push(Condition::UrlWildcard(alternation(
-                "url_wildcard",
-                &sources,
-                false,
-            )?));
+            c.push(Condition::UrlWildcard {
+                re: alternation("url_wildcard", &sources, false)?,
+                hosts: pats.iter().map(|p| url_wildcard_host(p)).collect(),
+            });
         }
         if let Some(v) = &rule.url_regex {
             let res = regex_list("url_regex", values("url_regex", v)?, false)?;
@@ -1242,7 +1277,7 @@ impl RuleMatcher {
                 | Condition::Bypass(_)
                 | Condition::Weekday(_)
                 | Condition::Time(_)
-                | Condition::UrlWildcard(_)
+                | Condition::UrlWildcard { .. }
                 | Condition::UrlRegex(_)
                 | Condition::Keyword(_) => true,
             })

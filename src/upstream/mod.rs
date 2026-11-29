@@ -377,6 +377,7 @@ pub enum UpstreamError {
 
 /// Settings shared by every dialer built from configuration.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct DialerOptions {
     /// TCP keepalive on upstream sockets (`None` disables).
     pub keepalive: Option<KeepaliveSettings>,
