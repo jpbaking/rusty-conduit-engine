@@ -589,7 +589,11 @@ mod tests {
         .await
         .unwrap();
         // A refused attempt advances immediately instead of waiting out the stagger delay.
-        assert!(started.elapsed() < HAPPY_EYEBALLS_DELAY);
+        // Windows retries a SYN answered by RST for about 2 s before it reports the refusal,
+        // so there the open candidate wins only after the stagger delay; skip the timing check.
+        if !cfg!(windows) {
+            assert!(started.elapsed() < HAPPY_EYEBALLS_DELAY);
+        }
         assert_eq!(stream.peer_addr().unwrap(), open_addr);
         accept.await.unwrap().unwrap();
     }
