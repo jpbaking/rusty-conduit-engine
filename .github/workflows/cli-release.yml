@@ -1,0 +1,238 @@
+name: CLI Release
+
+# Reusable release pipeline for rusty-conduit, rusty-conduit-ssh, and rusty-conduit-switch.
+# Each CLI's release.yml calls it by full commit SHA on a `v*` tag and must grant
+# `contents: write` and `packages: write`. It runs in the calling repository: the checkout,
+# the tag, the GHCR image name, and the Dockerfile's `prebuilt` target all come from the
+# caller.
+on:
+  workflow_call:
+    inputs:
+      binary:
+        description: Cargo binary name; also prefixes the archive names and the release title
+        required: true
+        type: string
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+  BINARY: ${{ inputs.binary }}
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+      - run: python3 scripts/check-pure-rust-crypto.py
+
+  build:
+    name: Build (${{ matrix.pkg }})
+    needs: verify
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - pkg: linux-amd64
+            os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+          - pkg: linux-arm64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            archive: tar.gz
+          - pkg: macos-amd64
+            os: macos-latest
+            target: x86_64-apple-darwin
+            archive: tar.gz
+          - pkg: macos-arm64
+            os: macos-latest
+            target: aarch64-apple-darwin
+            archive: tar.gz
+          - pkg: windows-amd64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+          - pkg: windows-arm64
+            os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            archive: zip
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.pkg }}
+
+      # `--version` reports the tag (without its leading `v`, pre-release suffix included)
+      # through the compile-time CONDUIT_RELEASE_VERSION. Bash runs on every matrix runner
+      # (Git Bash on Windows); GITHUB_ENV carries the value into the build step.
+      - name: Derive release version
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          BASE="${VERSION%%-*}"
+          CRATE="$(tr -d '\r' < Cargo.toml | sed -n 's/^version = "\(.*\)"$/\1/p' | head -n 1)"
+          if [ "${BASE}" != "${CRATE}" ]; then
+            echo "::error::tag ${GITHUB_REF_NAME} (base ${BASE}) does not match Cargo.toml version ${CRATE}"
+            exit 1
+          fi
+          echo "CONDUIT_RELEASE_VERSION=${VERSION}" >> "${GITHUB_ENV}"
+          echo "release version: ${VERSION}"
+
+      - name: Build release binary
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          test -n "${CONDUIT_RELEASE_VERSION}"
+          cargo build --release --locked --target "${TARGET}"
+
+      - name: Package archive (Unix)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          PKG: ${{ matrix.pkg }}
+        run: |
+          set -euo pipefail
+          STAGE="${BINARY}-${GITHUB_REF_NAME}-${PKG}"
+          mkdir -p "${STAGE}" dist
+          cp "target/${TARGET}/release/${BINARY}" "${STAGE}/"
+          cp -R README.md LICENSE docs "${STAGE}/"
+          tar -czf "dist/${STAGE}.tar.gz" "${STAGE}"
+
+      - name: Package archive (Windows)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
+          PKG: ${{ matrix.pkg }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $Stage = "$($env:BINARY)-$($env:GITHUB_REF_NAME)-$($env:PKG)"
+          New-Item -ItemType Directory -Force -Path $Stage, dist | Out-Null
+          Copy-Item "target/$($env:TARGET)/release/$($env:BINARY).exe" "$Stage/"
+          Copy-Item -Recurse README.md, LICENSE, docs "$Stage/"
+          Compress-Archive -Path $Stage -DestinationPath "dist/$Stage.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.pkg }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum "${BINARY}"-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          # A `-` suffix (e.g. v2.3.0-beta.1) marks a pre-release.
+          extra=()
+          case "${TAG#v}" in *-*) extra=(--prerelease) ;; esac
+          gh release create "${TAG}" dist/* \
+            --title "${BINARY} ${TAG}" \
+            --generate-notes \
+            ${extra[@]+"${extra[@]}"}
+
+  docker:
+    name: Publish Docker Image (GHCR)
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist-linux-amd64
+          path: artifacts/linux-amd64
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist-linux-arm64
+          path: artifacts/linux-arm64
+
+      - name: Stage prebuilt Linux binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          for arch in amd64 arm64; do
+            mkdir -p "dist/linux-${arch}"
+            tar -xzf "artifacts/linux-${arch}"/*.tar.gz --strip-components=1 -C "dist/linux-${arch}"
+            test -x "dist/linux-${arch}/${BINARY}"
+          done
+
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          flavor: |
+            latest=auto
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}
+
+      - name: Build and push multi-arch image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: prebuilt
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}

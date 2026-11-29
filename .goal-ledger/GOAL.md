@@ -1,69 +1,53 @@
-# GOAL — Engine v0.8.0: optimization follow-ups F-03 to F-08
+# GOAL — Shared CI and release workflow templates for the three CLIs (F-12, host side)
 
 ## Goal
-- Goal ID: 20261129-engine-v0-8-0
-- Outcome: rusty-conduit-engine carries the engine side of roadmap follow-ups F-03 (shared CLI flag macro), F-04 (shared `ReverseProxy`), F-06 (compiled filter on direct dials), F-05 (`#[non_exhaustive]` option structs), F-07 (`PinnedRouting` by value, plus dropping the dead `with_mitm` parameter) and F-08 (indexed URL and mixed rule lists), verified against all four consumers before release, and is ready to tag `v0.8.0`.
-- Done when: the Full verification command exits 0 on the work branch; every phase `## Verify` passes; phase-0006 shows each of the four consumers passing its own gate against the work-branch engine, with byte-identical `--help` output for the three CLIs; `Cargo.toml` says `version = "0.8.0"`; `docs/DIVERGENCE-LEDGER.md`, `docs/TODO.md` and `DOX.md` describe every change.
+- Goal ID: 20261130-cli-workflow-templates
+- Outcome: The engine repository hosts `workflow_call`-only templates `.github/workflows/cli-ci.yml` and `.github/workflows/cli-release.yml` that reproduce the three CLIs' current CI and release pipelines, with the binary name as the only input, documented in `DOX.md`.
+- Done when: both template files and the two `DOX.md` additions are byte-identical to the planner's pre-verified scratch commit `f73cad313c258bed0519dd94ddb36582e5c0c2e3`, and the Full verification command exits 0.
 - Goal status: completed
 - Goal status meaning: drafting | approved | executing | blocked-on-human | in-review | awaiting-acceptance | completed | abandoned
-- Last completed phase: phase-0007
+- Last completed phase: phase-0002
 
 ## Execution
 - Execution mode: delegated
-- Planner tier: Claude Code (Fable 5); design phases may use a herdr-subagent running `claude --model opus --effort medium`
-- Executor tier: opencode Ornith apex (`remote-lm/ornith-1.5-35b-a3b-apex-mtp`) via the herdr-subagent skill
-- Full verification: cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo clippy --all-targets --no-default-features --locked -- -D warnings && cargo clippy --all-targets --all-features --locked -- -D warnings && cargo test --locked && cargo test --no-default-features --locked && cargo test --all-features --locked && python3 scripts/check-pure-rust-crypto.py
+- Planner tier: Claude Fable 5 (plans, pre-verifies every phase in the scratch worktree `/tmp/rce-f12`, reviews, accepts)
+- Executor tier: opencode with `remote-lm/nvidia-nemotron-3.5-bolt-74b-a9b-24gb` (Nemotron, opencode's default model) in a herdr pane
+- Full verification: docker run --rm -v "$PWD:/repo" --workdir /repo rhysd/actionlint:1.7.7 -ignore 'label "windows-11-arm" is unknown' .github/workflows/*.yml && git diff --exit-code f73cad313c258bed0519dd94ddb36582e5c0c2e3 -- .github/workflows DOX.md && python3 scripts/check-pure-rust-crypto.py
 
 ## Git
 - Repository: yes
 - Strategy: isolated-branch
 - Starting branch: main
-- Work branch: goal/20261129-engine-v0-8-0
-- Baseline commit: bc6985903de6fc2ed2a2101b2fec3f217e3ca529
-- Starting upstream at start: origin/main@bc6985903de6fc2ed2a2101b2fec3f217e3ca529
+- Work branch: goal/20261130-cli-workflow-templates
+- Baseline commit: 702643df652f7f6a5061c1bd1297c0a2b51ef24a
+- Starting upstream at start: origin/main@702643df652f7f6a5061c1bd1297c0a2b51ef24a
 - Work upstream at start: none
 
 ## Phases
-- [done] phase-0001 — F-06: compiled destination filter on direct dials
-- [done] phase-0002 — Breaking API: F-07 PinnedRouting, with_mitm flag, F-05 non_exhaustive
-- [done] phase-0003 — F-04: engine ReverseProxy
-- [done] phase-0004 — F-08: index URL rules and mixed rule lists
-- [done] phase-0005 — F-03: shared CLI flag macro in cli-support
-- [done] phase-0006 — Consumer compatibility check against the work branch
-- [done] phase-0007 — Divergence ledger, docs, and version 0.8.0
+- [done] phase-0001 — Add the reusable CLI CI and release workflows
+- [done] phase-0002 — Document the templates in DOX.md
 
 ## Handoff
 - Current position: completed
 - Next role: planner
 - Next action: none
-- Last verified evidence: Gate D Full verification exit 0 (tests 243 / 228 / 288)
+- Last verified evidence: Gate D Full verification passed (actionlint clean, templates and DOX.md identical to f73cad3, PURE_RUST_CRYPTO_OK), 2026-11-30
 - Blockers: none
 
 ## Review
-- Reviewed by: planner, Claude Code (Fable 5), 2026-11-29
-- Verification result: pass — Full verification exit 0: fmt; clippy default / no-default-features / all-features clean; tests 243 / 228 / 288 passed, 0 failed; PURE_RUST_CRYPTO_OK. Consumers (phase-0006): rusty-conduit 98, rusty-conduit-ssh 179, rusty-conduit-switch 141, rusty-conduit-gui 663 Rust + 103 UI tests pass on the work-branch engine; 11/11 CLI help outputs byte-identical to main
-- Diff reviewed: bc69859..HEAD, 37 non-ledger paths (+1862 / −398); every phase diff read in full at its acceptance (phases 0001–0003 and 0007 executor diffs, 0004–0006 planner patches); all paths within a phase's Scope: In except the finding below
-- Findings: (1) fixed — phase-0001 test comments wrongly said the accept loop makes the dial return (phase-0001 fix-up 6); (2) accepted — phase-0002 also edited src/http/forward.rs and src/http/tunnel.rs, outside its explicit In list, with the same allowed call-site edits (`route.as_ref()` → `&route`); (3) open, user decision — executor close commit 8e8aff7 has no Goal-ID/Goal-Phase trailers, so the validator reports 1 error and automatic squash is unavailable; a `git merge --squash` into main (the workspace's merge pattern) removes it; (4) note — phase-0003 was one combined commit without a begin marker; (5) note for the consumer goals — the non_exhaustive port in rusty-conduit-switch and the GUI used `{ let mut x = T::default(); …; x }` block expressions (scratch converter); consumers may prefer the let-binding form used in rusty-conduit
+- Reviewed by: planner (Claude Fable 5), 2026-11-30
+- Verification result: Full verification exit 0 (actionlint 1.7.7 clean with the known `windows-11-arm` label ignored; `git diff --exit-code f73cad3 -- .github/workflows DOX.md` empty; PURE_RUST_CRYPTO_OK)
+- Diff reviewed: 702643d..HEAD, read in full; 3 non-ledger paths (`.github/workflows/cli-ci.yml`, `.github/workflows/cli-release.yml`, `DOX.md`), all inside a phase's Scope; every commit carries the Goal-ID; no merges or foreign commits
+- Findings: no code findings. Executor process issues only: phase-0001 skipped its begin marker and wrote `Status: completed` (fixed by steering), and phase-0002 left `## Evidence` empty (planner recorded the re-run). The templates only run once a CLI calls them, so their first real run is each CLI's CI after this commit is pushed
 
 ## Log
-- created ledger with 7 phases (consumer adoption is a separate goal per consumer repo after the v0.8.0 tag is pushed)
-- route_bench baseline at bc69859 (release, macOS dev machine): N=5000 host 70 ns, wildcard 84 ns (compile 147 ms), mixed 29 500 ns, url 45 194 ns per route
-- Gate A approved by user 2026-11-29: include F-05 (folded into phase-0002; ReverseProxyOptions also non_exhaustive); F-03 may add clap as a dev-dependency only; branch goal/20261129-engine-v0-8-0
-- Gate B: created goal/20261129-engine-v0-8-0 from main at bc69859; replaced the completed 20261129-engine-import-color ledger (kept in history)
-- Gate C: execution started; phase-0001 delegated to opencode Ornith apex (herdr sub-f06)
-- phase-0001 done: F-06 compiled destination filter on direct dials — `connect_upstream_compiled` + `DialFilter` in src/net.rs, `CompiledFilter` in DirectDialer, equivalence + refusal tests; fmt/clippy/test all exit 0
-- phase-0001 accepted by planner after diff review and Verify re-run; F-08 and F-03 designs prototyped and approved (logged in phase-0004 / phase-0005); phase-0002 delegated to the same opencode session
-- phase-0002 done: F-07 `PinnedRouting` (State/Custom) returned by `RouteResolver::pin` and all impls; `PinnedState` removed; `EngineHandlers::with_mitm` takes only the interceptor; F-05 `#[non_exhaustive]` on 9 option/CLI structs; consumer test/example literals rewritten to `default()`+fields; fmt/clippy/test all exit 0
-- phase-0002 accepted by planner; executor close commit 8e8aff7 lacks Goal-ID/Goal-Phase trailers (validator error, accepted as known until the user decides on rewording; no amend/rebase done); phase-0003 delegated
-- phase-0003 done: F-04 engine ReverseProxy — new `pub mod reverse` (src/reverse.rs): ReverseForward::spec, #[non_exhaustive] ReverseProxyOptions (Default + enabled/is_multiplexed/listen_plan/routing), ReverseProxy::start(opts, mitm, logger, build_handlers) binding an ephemeral-loopback Server over `direct` with the filter on DialerOptions, reaper via MitmState cache; 4 adapted tests + 1 no-closure test; fmt/clippy/test all exit 0
-- phase-0003 accepted by planner; phase-0004 begun by planner
-- phase-0004 done by planner
-- ledger repair: planner design/progress lines for phase-0004 and phase-0005 had been appended inside ## Sub-tasks (helper matched a backticked `## Log` in sub-task text); moved verbatim to ## Log / ## Evidence
-- phase-0005 begun by planner
-- phase-0005 done by planner
-- phase-0006 begun by planner
-- phase-0006 done by planner; phase-0007 delegated to opencode Ornith
-- phase-0007 done by executor: version bumped to 0.8.0 (Cargo.toml + Cargo.lock); DIVERGENCE-LEDGER.md M-23..M-28; TODO.md routing/with_mitm bullets collapsed/removed; DOX.md reverse + RuleIndex + CompiledFilter entries; release notes at /tmp/rce-v080-release-notes.md; Verify exits 0 (fmt/clippy/test 288/0); executor close commit will carry Goal-ID/Goal-Phase trailers
-- phase-0007 accepted by planner; Gate D started; Gate D finding 1 (phase-0001 test comments) fixed as phase-0001 fix-up sub-task 6
-- Gate D passed (planner); goal awaiting user acceptance
-- 2026-11-29 user accepted the result and chose a squash merge into main (finding 3 resolved by the squash: commit 8e8aff7 does not reach main); v0.8.0 tag and push approved; ledger completed
+- created ledger with 2 phases. Roadmap follow-up F-12 (workspace `docs/OPTIMIZATION.md`): the three CLIs' `ci.yml` files are byte-identical and their `release.yml` files differ only in the binary name, so one pair of templates with a `binary` input replaces them. The user chose the engine as host and full-SHA pins in the CLIs (2026-11-30). The CLI callers are separate goals in each CLI repository, after this goal is merged into `main`
+- 2026-11-30: user approved the plan, the goal branch, execution, and a local squash merge into main after a clean Gate D, with no push (Gates A–C)
+- delegated phase-0001 to opencode (Nemotron) in herdr
+- closed phase-0001 (executor)
+- planner reviewed phase-0001: Verify re-run passed, workflows identical to f73cad3. The executor first skipped the begin marker and close commit and wrote `Status: completed`; fixed after one steering turn (close commit d006cc4, whose Goal-ID line is separated from the trailer block by a blank line)
+- delegated phase-0002 to opencode (Nemotron) in herdr, with prepared commit message files
+- 2026-11-30: phase-0002 Status set to ongoing; begin commit prepared
+- closed phase-0002 (executor)
+- closed phase-0002 (executor); planner ran Gate D: passed
+- 2026-11-30: accepted under the user's up-front approval; squash-merged into main as one commit, goal branch deleted, nothing pushed
