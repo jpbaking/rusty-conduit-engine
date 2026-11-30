@@ -17,6 +17,9 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_NET_GIT_FETCH_WITH_CLI: "true"
   BINARY: ${{ inputs.binary }}
+  # Linux binaries must run on glibc 2.35 (Debian 12, Ubuntu 22.04) and newer, so they are built
+  # on ubuntu-22.04 runners and the build fails if one needs a newer GLIBC_ symbol version.
+  GLIBC_FLOOR: "2.35"
 
 permissions:
   contents: read
@@ -45,11 +48,11 @@ jobs:
       matrix:
         include:
           - pkg: linux-amd64
-            os: ubuntu-24.04
+            os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             archive: tar.gz
           - pkg: linux-arm64
-            os: ubuntu-24.04-arm
+            os: ubuntu-22.04-arm
             target: aarch64-unknown-linux-gnu
             archive: tar.gz
           - pkg: macos-amd64
@@ -76,7 +79,7 @@ jobs:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
-          key: release-${{ matrix.pkg }}
+          key: release-${{ matrix.pkg }}-${{ matrix.os }}
 
       # `--version` reports the tag (without its leading `v`, pre-release suffix included)
       # through the compile-time CONDUIT_RELEASE_VERSION. Bash runs on every matrix runner
@@ -103,6 +106,21 @@ jobs:
           set -euo pipefail
           test -n "${CONDUIT_RELEASE_VERSION}"
           cargo build --release --locked --target "${TARGET}"
+
+      - name: Check the glibc floor
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          BIN="target/${TARGET}/release/${BINARY}"
+          NEEDED="$(readelf -V -W "${BIN}" | grep -oE 'Name: GLIBC_[0-9]+(\.[0-9]+)+' | sed 's/Name: GLIBC_//' | sort -V | tail -n 1)"
+          echo "${BIN} needs glibc ${NEEDED:-none} (floor ${GLIBC_FLOOR})"
+          if [ -n "${NEEDED}" ] && [ "$(printf '%s\n' "${GLIBC_FLOOR}" "${NEEDED}" | sort -V | tail -n 1)" != "${GLIBC_FLOOR}" ]; then
+            echo "::error::${BIN} needs glibc ${NEEDED}, newer than the ${GLIBC_FLOOR} floor"
+            exit 1
+          fi
 
       - name: Package archive (Unix)
         if: matrix.archive == 'tar.gz'
